@@ -1,0 +1,425 @@
+#!/usr/bin/env bash
+# usb-list - list connected USB devices from sysfs, in a readable table.
+# Read-only: never touches the devices, only reads /sys/bus/usb/devices.
+set -u
+
+VERSION="1.0.0"
+SYSFS="/sys/bus/usb/devices"
+MATCH=""
+NO_HUBS=0
+HUBS_ONLY=0
+MIN_SPEED=""
+SORT="bus"
+JSON=0
+QUIET=0
+DETAIL=0
+SHOW_SERIAL=0
+COLOR_MODE="auto"
+
+usage() {
+    cat <<'EOF'
+usb-list - list connected USB devices (from sysfs, read-only)
+
+Usage: usb-list [options]
+
+Options:
+  --match TEXT      only devices whose name, VID:PID, class, driver or
+                    sysfs name contains TEXT (case-insensitive)
+  --no-hubs         hide hubs (including root hubs)
+  --hubs-only       show hubs only
+  --min-speed MBPS  only devices at least this fast (e.g. 480, 5000)
+  --sort bus|speed|name
+                    sort order (default: bus; speed is fastest first)
+  --detail          extra lines per device (USB version, ports, ...)
+  --serial          include serial numbers (hidden by default)
+  --json            JSON array output (always an array, [] when empty)
+  --quiet           table rows only, no header or summary
+  --color           force colour
+  --no-color        disable colour (also honours NO_COLOR)
+  --sysfs DIR       read devices from DIR instead of
+                    /sys/bus/usb/devices (for testing / snapshots)
+  -h, --help        this help
+  --version         print version
+
+Columns: BUS-DEV is busnum-devnum, ID is VID:PID, SPEED is the
+negotiated link speed, DRIVER lists the interface drivers bound to
+the device. Device names are indented by hub depth.
+
+Exit codes: 0 = at least one device shown, 1 = none found/matched,
+2 = usage error or sysfs directory missing.
+EOF
+}
+
+die() {
+    printf 'usb-list: %s\n' "$1" >&2
+    exit 2
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --match)
+            [ $# -ge 2 ] || die "--match needs a value"
+            MATCH="$2"; shift 2 ;;
+        --match=*) MATCH="${1#--match=}"; shift ;;
+        --no-hubs) NO_HUBS=1; shift ;;
+        --hubs-only) HUBS_ONLY=1; shift ;;
+        --min-speed)
+            [ $# -ge 2 ] || die "--min-speed needs a value"
+            MIN_SPEED="$2"; shift 2 ;;
+        --min-speed=*) MIN_SPEED="${1#--min-speed=}"; shift ;;
+        --sort)
+            [ $# -ge 2 ] || die "--sort needs a value"
+            SORT="$2"; shift 2 ;;
+        --sort=*) SORT="${1#--sort=}"; shift ;;
+        --detail) DETAIL=1; shift ;;
+        --serial) SHOW_SERIAL=1; shift ;;
+        --json) JSON=1; shift ;;
+        --quiet) QUIET=1; shift ;;
+        --color) COLOR_MODE="always"; shift ;;
+        --no-color) COLOR_MODE="never"; shift ;;
+        --sysfs)
+            [ $# -ge 2 ] || die "--sysfs needs a value"
+            SYSFS="$2"; shift 2 ;;
+        --sysfs=*) SYSFS="${1#--sysfs=}"; shift ;;
+        -h|--help) usage; exit 0 ;;
+        --version) printf 'usb-list %s\n' "$VERSION"; exit 0 ;;
+        *) die "unknown option: $1 (try --help)" ;;
+    esac
+done
+
+[ "$NO_HUBS" -eq 1 ] && [ "$HUBS_ONLY" -eq 1 ] && die "--no-hubs and --hubs-only conflict"
+case "$SORT" in
+    bus|speed|name) ;;
+    *) die "--sort must be bus, speed or name" ;;
+esac
+if [ -n "$MIN_SPEED" ]; then
+    case "$MIN_SPEED" in
+        *[!0-9.]*|.*|*.*.*) die "--min-speed must be a number (Mbps)" ;;
+    esac
+fi
+[ -d "$SYSFS" ] || die "sysfs directory not found: $SYSFS"
+
+USE_COLOR=0
+if [ "$COLOR_MODE" = "always" ]; then
+    USE_COLOR=1
+elif [ "$COLOR_MODE" = "auto" ] && [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    USE_COLOR=1
+fi
+C_RESET="" C_GREEN="" C_RED="" C_DIM=""
+if [ "$USE_COLOR" -eq 1 ]; then
+    C_RESET=$'\033[0m' C_GREEN=$'\033[32m' C_RED=$'\033[31m' C_DIM=$'\033[2m'
+fi
+
+# read_attr DIR NAME -> first line of the attribute, tabs/newlines removed
+read_attr() {
+    local value=""
+    if [ -f "$1/$2" ]; then
+        IFS= read -r value < "$1/$2" || true
+    fi
+    value="${value//$'\t'/ }"
+    value="${value//$'\r'/}"
+    printf '%s' "$value"
+}
+
+class_name() {
+    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+        00) printf 'per-interface' ;;
+        01) printf 'audio' ;;
+        02) printf 'cdc-comm' ;;
+        03) printf 'hid' ;;
+        05) printf 'physical' ;;
+        06) printf 'image' ;;
+        07) printf 'printer' ;;
+        08) printf 'mass-storage' ;;
+        09) printf 'hub' ;;
+        0a) printf 'cdc-data' ;;
+        0b) printf 'smart-card' ;;
+        0d) printf 'content-sec' ;;
+        0e) printf 'video' ;;
+        0f) printf 'healthcare' ;;
+        10) printf 'audio-video' ;;
+        dc) printf 'diagnostic' ;;
+        e0) printf 'wireless' ;;
+        ef) printf 'misc' ;;
+        fe) printf 'application' ;;
+        ff) printf 'vendor' ;;
+        "") printf 'unknown' ;;
+        *) printf 'class-%s' "$1" ;;
+    esac
+}
+
+# speed_label MBPS -> "480M high", "5G super", "12M full", "1.5M low", "-"
+speed_label() {
+    awk -v s="$1" 'BEGIN {
+        if (s == "" || s + 0 <= 0) { print "-"; exit }
+        if (s >= 20000)      printf "%gG super+", s / 1000
+        else if (s >= 10000) printf "%gG super+", s / 1000
+        else if (s >= 5000)  printf "%gG super", s / 1000
+        else if (s >= 480)   printf "%gM high", s
+        else if (s >= 12)    printf "%gM full", s
+        else                 printf "%gM low", s
+    }'
+}
+
+json_escape() {
+    printf '%s' "$1" | awk '
+        BEGIN { ORS = "" }
+        {
+            gsub(/\\/, "\\\\"); gsub(/"/, "\\\"")
+            gsub(/\t/, "\\t"); gsub(/\r/, "\\r")
+            print
+        }'
+}
+
+json_string_or_null() {
+    if [ -n "$1" ]; then
+        printf '"%s"' "$(json_escape "$1")"
+    else
+        printf 'null'
+    fi
+}
+
+json_number_or_null() {
+    case "$1" in
+        ""|*[!0-9.]*|.*|*.*.*) printf 'null' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+US=$'\x1f'
+records=()
+total=0
+
+for path in "$SYSFS"/*; do
+    [ -d "$path" ] || continue
+    name="${path##*/}"
+    case "$name" in
+        *:*) continue ;;  # interface, not a device
+    esac
+    [ -f "$path/idVendor" ] || continue
+    total=$((total + 1))
+
+    vid="$(read_attr "$path" idVendor)"
+    pid="$(read_attr "$path" idProduct)"
+    manufacturer="$(read_attr "$path" manufacturer)"
+    product="$(read_attr "$path" product)"
+    serial="$(read_attr "$path" serial)"
+    class_code="$(read_attr "$path" bDeviceClass)"
+    class="$(class_name "$class_code")"
+    speed="$(read_attr "$path" speed)"
+    busnum="$(read_attr "$path" busnum)"
+    devnum="$(read_attr "$path" devnum)"
+    removable="$(read_attr "$path" removable)"
+    authorized="$(read_attr "$path" authorized)"
+    version="$(read_attr "$path" version)"
+    bcd_device="$(read_attr "$path" bcdDevice)"
+    maxchild="$(read_attr "$path" maxchild)"
+
+    # Interface drivers: <device>:<config>.<interface>/driver symlinks.
+    drivers=""
+    for iface in "$path"/*:*; do
+        [ -e "$iface/driver" ] || [ -L "$iface/driver" ] || continue
+        target="$(readlink "$iface/driver" 2>/dev/null || true)"
+        [ -n "$target" ] || continue
+        driver="${target##*/}"
+        case ",$drivers," in
+            *",$driver,"*) ;;
+            *) drivers="${drivers:+$drivers,}$driver" ;;
+        esac
+    done
+    # Some devices bind a driver directly.
+    if [ -z "$drivers" ] && [ -L "$path/driver" ]; then
+        target="$(readlink "$path/driver" 2>/dev/null || true)"
+        [ -n "$target" ] && drivers="${target##*/}"
+    fi
+
+    device="$manufacturer"
+    if [ -n "$product" ]; then
+        device="${device:+$device }$product"
+    fi
+    [ -n "$device" ] || device="(unnamed device)"
+
+    # Depth in the hub tree: usb1 -> 0, 1-1 -> 1, 1-1.2 -> 2, ...
+    case "$name" in
+        usb*) depth=0 ;;
+        *)
+            dots="${name//[^.]/}"
+            depth=$(( ${#dots} + 1 ))
+            ;;
+    esac
+
+    is_hub=0
+    [ "$class_code" = "09" ] && is_hub=1
+
+    # Filters.
+    [ "$NO_HUBS" -eq 1 ] && [ "$is_hub" -eq 1 ] && continue
+    [ "$HUBS_ONLY" -eq 1 ] && [ "$is_hub" -eq 0 ] && continue
+    if [ -n "$MIN_SPEED" ]; then
+        awk -v s="$speed" -v m="$MIN_SPEED" 'BEGIN { exit !(s != "" && s + 0 >= m + 0) }' || continue
+    fi
+    if [ -n "$MATCH" ]; then
+        haystack="$name $vid:$pid $class $drivers $device"
+        case "$(printf '%s' "$haystack" | tr '[:upper:]' '[:lower:]')" in
+            *"$(printf '%s' "$MATCH" | tr '[:upper:]' '[:lower:]')"*) ;;
+            *) continue ;;
+        esac
+    fi
+
+    flags=""
+    [ "$is_hub" -eq 1 ] && flags="HUB"
+    [ "$removable" = "removable" ] && flags="${flags:+$flags,}REMOVABLE"
+    [ "$authorized" = "0" ] && flags="${flags:+$flags,}UNAUTHORIZED"
+    [ -n "$flags" ] || flags="-"
+
+    records+=("${busnum}${US}${devnum}${US}${name}${US}${vid}${US}${pid}${US}${speed}${US}${class}${US}${drivers}${US}${device}${US}${flags}${US}${manufacturer}${US}${product}${US}${serial}${US}${removable}${US}${authorized}${US}${version}${US}${bcd_device}${US}${maxchild}${US}${depth}")
+done
+
+# Sort. Keys are prepended, sorted, then stripped again.
+sorted=()
+if [ "${#records[@]}" -gt 0 ]; then
+    keyed=()
+    for record in "${records[@]}"; do
+        IFS="$US" read -r busnum devnum name vid pid speed class drivers device flags manufacturer product serial removable authorized version bcd_device maxchild depth <<< "$record"
+        case "$SORT" in
+            bus)   key="$(printf '%06d %06d %s' "${busnum:-0}" "${devnum:-0}" "$name")" ;;
+            speed) key="$(awk -v s="$speed" 'BEGIN { printf "%012.2f", 1000000 - (s == "" ? 0 : s) }') $name" ;;
+            name)  key="$(printf '%s' "$device" | tr '[:upper:]' '[:lower:]') $name" ;;
+        esac
+        keyed+=("${key}${US}${record}")
+    done
+    while IFS= read -r line; do
+        sorted+=("${line#*"$US"}")
+    done < <(printf '%s\n' "${keyed[@]}" | LC_ALL=C sort)
+fi
+
+shown="${#sorted[@]}"
+
+if [ "$JSON" -eq 1 ]; then
+    printf '['
+    first=1
+    for record in "${sorted[@]}"; do
+        IFS="$US" read -r busnum devnum name vid pid speed class drivers device flags manufacturer product serial removable authorized version bcd_device maxchild depth <<< "$record"
+        [ "$first" -eq 1 ] || printf ','
+        first=0
+        printf '\n  {"name": "%s", "bus": %s, "device_number": %s, "vendor_id": %s, "product_id": %s, "manufacturer": %s, "product": %s, "device": "%s", "class": "%s", "speed_mbps": %s, "speed_label": "%s", "drivers": [' \
+            "$(json_escape "$name")" \
+            "$(json_number_or_null "$busnum")" \
+            "$(json_number_or_null "$devnum")" \
+            "$(json_string_or_null "$vid")" \
+            "$(json_string_or_null "$pid")" \
+            "$(json_string_or_null "$manufacturer")" \
+            "$(json_string_or_null "$product")" \
+            "$(json_escape "$device")" \
+            "$(json_escape "$class")" \
+            "$(json_number_or_null "$speed")" \
+            "$(speed_label "$speed")"
+        if [ -n "$drivers" ]; then
+            IFS=',' read -r -a driver_list <<< "$drivers"
+            driver_first=1
+            for one_driver in "${driver_list[@]}"; do
+                [ "$driver_first" -eq 1 ] || printf ', '
+                driver_first=0
+                printf '"%s"' "$(json_escape "$one_driver")"
+            done
+        fi
+        printf '], "removable": %s, "authorized": %s, "usb_version": %s, "device_version": %s, "ports": %s, "depth": %s, "flags": "%s"' \
+            "$(json_string_or_null "$removable")" \
+            "$(json_number_or_null "$authorized")" \
+            "$(json_string_or_null "$version")" \
+            "$(json_string_or_null "$bcd_device")" \
+            "$(json_number_or_null "$maxchild")" \
+            "$depth" \
+            "$(json_escape "$flags")"
+        if [ "$SHOW_SERIAL" -eq 1 ]; then
+            printf ', "serial": %s' "$(json_string_or_null "$serial")"
+        fi
+        printf '}'
+    done
+    [ "$shown" -gt 0 ] && printf '\n'
+    printf ']\n'
+    [ "$shown" -gt 0 ] && exit 0
+    exit 1
+fi
+
+if [ "$shown" -eq 0 ]; then
+    if [ "$total" -eq 0 ]; then
+        printf 'No USB devices found in %s.\n' "$SYSFS" >&2
+    else
+        printf 'No USB devices match (of %d connected).\n' "$total" >&2
+    fi
+    exit 1
+fi
+
+# Column widths.
+w_bus=7 w_id=9 w_speed=11 w_class=5 w_driver=6
+for record in "${sorted[@]}"; do
+    IFS="$US" read -r busnum devnum name vid pid speed class drivers device flags manufacturer product serial removable authorized version bcd_device maxchild depth <<< "$record"
+    bus_dev="${busnum:-?}-${devnum:-?}"
+    [ "${#bus_dev}" -gt "$w_bus" ] && w_bus="${#bus_dev}"
+    id="${vid:-????}:${pid:-????}"
+    [ "${#id}" -gt "$w_id" ] && w_id="${#id}"
+    label="$(speed_label "$speed")"
+    [ "${#label}" -gt "$w_speed" ] && w_speed="${#label}"
+    [ "${#class}" -gt "$w_class" ] && w_class="${#class}"
+    [ "${#drivers}" -gt "$w_driver" ] && w_driver="${#drivers}"
+done
+
+if [ "$QUIET" -eq 0 ]; then
+    printf '%-*s  %-*s  %-*s  %-*s  %-*s  %s\n' \
+        "$w_bus" "BUS-DEV" "$w_id" "ID" "$w_speed" "SPEED" \
+        "$w_class" "CLASS" "$w_driver" "DRIVER" "DEVICE"
+fi
+
+for record in "${sorted[@]}"; do
+    IFS="$US" read -r busnum devnum name vid pid speed class drivers device flags manufacturer product serial removable authorized version bcd_device maxchild depth <<< "$record"
+    bus_dev="${busnum:-?}-${devnum:-?}"
+    id="${vid:-????}:${pid:-????}"
+    label="$(speed_label "$speed")"
+    indent=""
+    i=0
+    while [ "$i" -lt "$depth" ]; do
+        indent="$indent  "
+        i=$((i + 1))
+    done
+    speed_out="$label"
+    if [ "$USE_COLOR" -eq 1 ] && awk -v s="$speed" 'BEGIN { exit !(s != "" && s + 0 >= 5000) }'; then
+        speed_out="${C_GREEN}${label}${C_RESET}"
+    fi
+    flags_out=""
+    if [ "$flags" != "-" ]; then
+        flags_out=" [$flags]"
+        if [ "$USE_COLOR" -eq 1 ]; then
+            case "$flags" in
+                *UNAUTHORIZED*) flags_out=" ${C_RED}[$flags]${C_RESET}" ;;
+                *) flags_out=" ${C_DIM}[$flags]${C_RESET}" ;;
+            esac
+        fi
+    fi
+    # Pad the speed column manually: colour codes break %-Ns widths.
+    pad=$((w_speed - ${#label}))
+    printf '%-*s  %-*s  %s%*s  %-*s  %-*s  %s%s%s\n' \
+        "$w_bus" "$bus_dev" "$w_id" "$id" "$speed_out" "$pad" "" \
+        "$w_class" "$class" "$w_driver" "${drivers:--}" \
+        "$indent" "$device" "$flags_out"
+    if [ "$DETAIL" -eq 1 ]; then
+        detail="sysfs $name"
+        [ -n "$version" ] && detail="$detail, USB $version"
+        [ -n "$bcd_device" ] && detail="$detail, device v$bcd_device"
+        [ -n "$maxchild" ] && [ "$maxchild" != "0" ] && detail="$detail, $maxchild ports"
+        [ -n "$removable" ] && [ "$removable" != "unknown" ] && detail="$detail, $removable"
+        [ "$authorized" = "0" ] && detail="$detail, NOT authorized"
+        if [ "$SHOW_SERIAL" -eq 1 ] && [ -n "$serial" ]; then
+            detail="$detail, serial $serial"
+        fi
+        printf '%*s%s\n' "$((w_bus + w_id + w_speed + w_class + w_driver + 10))" "" "$indent$detail"
+    fi
+done
+
+if [ "$QUIET" -eq 0 ]; then
+    if [ "$shown" -eq "$total" ]; then
+        printf '%d USB device(s).\n' "$total"
+    else
+        printf '%d of %d USB device(s) shown.\n' "$shown" "$total"
+    fi
+fi
+exit 0
